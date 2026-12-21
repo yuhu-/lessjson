@@ -19,14 +19,50 @@
 
 namespace lessjson {
 
+// Forward declarations for functions used by JsonWriter but defined elsewhere
+char* formatFloat(float value, int precision, char* buffer, size_t buffer_size,
+                  float lower_threshold, float upper_threshold);
+
+class JsonWriter;  // Forward declaration for detail functions
+
+namespace detail {
+
+// Declarations of functions that will be moved with JsonWriter
+void writeEscapedJson(std::string_view s, const JsonChunkVisitor& visitor);
+void appendHexFieldToWriter(JsonWriter& writer, ByteView data);
+
+}  // namespace detail
+
+/**
+ * @brief Helper for zero-allocation streaming JSON generation.
+ * Buffers small parts and flushes to the JsonChunkVisitor to minimize calls.
+ * Optimized for ESP32-C3 stack usage (256-byte buffer).
+ */
 class JsonWriter {
  public:
+  /**
+   * @brief RAII helper to ensure JSON containers (objects/arrays) are closed.
+   */
   class Scope {
    public:
     enum Type { object, array };
 
-    Scope(JsonWriter& writer, Type type);
-    ~Scope();
+    Scope(JsonWriter& writer, Type type) : writer_(writer), type_(type) {
+      if (type_ == object) {
+        writer_.startObject();
+      } else {
+        writer_.startArray();
+      }
+    }
+
+    ~Scope() {
+      if (type_ == object) {
+        writer_.endObject();
+      } else {
+        writer_.endArray();
+      }
+    }
+
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;
 
@@ -35,63 +71,350 @@ class JsonWriter {
     Type type_;
   };
 
-  explicit JsonWriter(JsonChunkVisitor visitor, bool pretty = false);
-  ~JsonWriter();
+  explicit JsonWriter(JsonChunkVisitor v, bool pretty = false)
+      : visitor_(std::move(v)), buffer_{}, pretty_(pretty) {}
 
-  Scope object_scope();
-  Scope array_scope();
-  Scope object_scope(std::string_view key);
-  Scope array_scope(std::string_view key);
+  ~JsonWriter() { flush(); }
 
-  void write(std::string_view s);
-  void flush();
+  /**
+   * @brief Returns a RAII scope for an object.
+   */
+  Scope objectScope() { return Scope(*this, Scope::object); }
 
-  void external_value();
-  void start_object();
-  void end_object();
-  void start_array();
-  void end_array();
-  void append_key(std::string_view key);
-  void write_escaped(std::string_view s);
+  /**
+   * @brief Returns a RAII scope for an array.
+   */
+  Scope arrayScope() { return Scope(*this, Scope::array); }
 
-  void write_value(std::monostate);
+  /**
+   * @brief Writes a key and returns a RAII scope for a nested object.
+   */
+  Scope objectScope(std::string_view key) {
+    appendKey(key);
+    return Scope(*this, Scope::object);
+  }
+
+  /**
+   * @brief Writes a key and returns a RAII scope for a nested array.
+   */
+  Scope arrayScope(std::string_view key) {
+    appendKey(key);
+    return Scope(*this, Scope::array);
+  }
+
+  void write(std::string_view s) {
+    if (pos_ + s.size() > sizeof(buffer_)) {
+      flush();
+      if (s.size() > sizeof(buffer_)) {
+        visitor_(s);
+        return;
+      }
+    }
+    std::memcpy(buffer_ + pos_, s.data(), s.size());
+    pos_ += s.size();
+  }
+
+  void flush() {
+    if (pos_ > 0) {
+      visitor_(std::string_view(buffer_, pos_));
+      pos_ = 0;
+    }
+  }
+
+  /**
+   * @brief Completes a value produced outside this writer.
+   *
+   * Use after appendKey() when the value bytes were emitted by another
+   * writer sharing the same chunk visitor (e.g. a nested fetchDevices
+   * call): flush() this writer first so chunk order stays valid, let the
+   * other writer complete, then call this to restore a consistent state.
+   * Emits nothing itself.
+   */
+  void externalValue() {
+    beforeValue();
+    afterValue();
+  }
+
+  void startObject() {
+    beforeValue();
+    write("{");
+    if (pretty_) indent_level_++;
+    first_ = true;
+  }
+
+  void endObject() {
+    if (pretty_) {
+      indent_level_--;
+      writeIndent();
+    }
+    write("}");
+    flush();
+    first_ = false;
+    after_key_ = false;
+  }
+
+  void startArray() {
+    beforeValue();
+    write("[");
+    if (pretty_) indent_level_++;
+    first_ = true;
+  }
+
+  void endArray() {
+    if (pretty_) {
+      indent_level_--;
+      writeIndent();
+    }
+    write("]");
+    flush();
+    first_ = false;
+    after_key_ = false;
+  }
+
+  void appendKey(std::string_view key) {
+    assert(!after_key_ && "afterValue() missing before next appendKey()");
+    if (!first_) write(",");
+    if (pretty_) writeIndent();
+    write("\"");
+    write(key);
+    write("\":");
+    if (pretty_) write(" ");
+    first_ = true;  // The following value is the 'first' for this key
+    after_key_ = true;
+  }
+
+  void writeEscaped(std::string_view s) {
+    // Optimized: Use a lambda to route chunks back through write() for
+    // buffering, instead of calling the raw visitor directly and bypassing the
+    // 256-byte buffer.
+    lessjson::detail::writeEscapedJson(
+        s, [this](std::string_view chunk) { this->write(chunk); });
+  }
+
+  // --- Value Writers (for arrays or raw values) ---
+
+  /**
+   * @brief Writes a null value.
+   */
+  void writeValue(std::monostate) {
+    beforeValue();
+    write("null");
+    afterValue();
+  }
+
+  /**
+   * @brief Writes a value from a variant.
+   */
   template <typename... Ts>
-  void write_value(const std::variant<Ts...>& val);
-  void write_value(std::string_view val);
-  void write_value(float val);
+  void writeValue(const std::variant<Ts...>& val) {
+    std::visit([this](const auto& arg) { this->writeValue(arg); }, val);
+  }
+
+  void writeValue(std::string_view val) {
+    beforeValue();
+    write("\"");
+    writeEscaped(val);
+    write("\"");
+    afterValue();
+  }
+
   template <typename T>
-  void write_value(T val);
+  std::enable_if_t<detail::has_to_json<T>::value, void> writeValue(
+      const T& val) {
+    beforeValue();
+    first_ = true;  // Inform child toJson that comma is already handled
+    flush();
+    val.toJson(*this);
+    afterValue();
+  }
 
-  void write_value_float(float val, int precision = 2);
-  void write_hex_value(ByteView data);
+  template <typename T>
+  std::enable_if_t<std::is_same_v<std::decay_t<T>, bool>, void> writeValue(
+      T val) {
+    beforeValue();
+    write(val ? "true" : "false");
+    afterValue();
+  }
 
-  void write_raw(std::string_view s);
-  void write_field(std::string_view key, std::string_view val);
+  /**
+   * @brief Overload to allow float usage in generic/variant contexts.
+   */
+  void writeValue(float val) { writeValueFloat(val); }
+
+  template <typename T>
+  std::enable_if_t<std::is_integral_v<std::decay_t<T>> &&
+                       !std::is_same_v<std::decay_t<T>, bool>,
+                   void>
+  writeValue(T val) {
+    beforeValue();
+    char buf[24];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), val);
+    if (ec == std::errc{}) {
+      write(std::string_view(buf, ptr - buf));
+    }
+    afterValue();
+  }
+
+  void writeValueFloat(float val, int precision = 2) {
+    beforeValue();
+    char buf[lessjson::JsonLimits::formatting_buffer_size]{};
+    const char* end = lessjson::formatFloat(
+        val, precision, buf, sizeof(buf),
+        lessjson::FormattingLimits::float_lower_threshold,
+        lessjson::FormattingLimits::float_upper_threshold);
+    write(std::string_view(buf, end - buf));
+    afterValue();
+  }
+
+  void writeHexValue(ByteView data) {
+    beforeValue();
+    write("\"");
+    lessjson::detail::appendHexFieldToWriter(*this, data);
+    write("\"");
+    afterValue();
+  }
+
+  // --- Field Writers (for objects) ---
+
+  void writeRaw(std::string_view s) {
+    if (pretty_ && !after_key_ && indent_level_ > 0) writeIndent();
+    after_key_ = false;
+    write(s);
+    afterValue();
+  }
+
+  void writeField(std::string_view key, std::string_view val) {
+    appendKey(key);
+    write("\"");
+    writeEscaped(val);
+    write("\"");
+    afterValue();
+  }
+
+  /**
+   * @brief Writes a field containing a variant value.
+   * Automatically handles the correct type mapping via std::visit.
+   */
   template <typename... Ts>
-  void write_field(std::string_view key, const std::variant<Ts...>& val);
-  void write_field(std::string_view key, const char* val);
-  void write_field(bool key_val, std::string_view key);
-  template <typename T>
-  void write_field(std::string_view key, T val);
-  void write_field_float(std::string_view key, float val, int precision = 2);
-  void write_hex_field(std::string_view key, ByteView data);
-  void write_field_hex(std::string_view key, ByteView data);
-  void write_timestamp_field(std::string_view key, std::uint64_t ms);
+  void writeField(std::string_view key, const std::variant<Ts...>& val) {
+    appendKey(key);
+    // Pass directly to variant writeValue to reuse dispatch logic
+    writeValue(val);
+    afterValue();
+  }
 
-  bool is_first() const { return first_; }
+  template <typename T>
+  std::enable_if_t<detail::has_to_json<T>::value, void> writeField(
+      std::string_view key, const T& val) {
+    appendKey(key);
+    first_ = true;  // Inform child toJson that comma is already handled
+    flush();
+    val.toJson(*this);
+    afterValue();
+  }
+
+  void writeField(std::string_view key, const char* val) {
+    appendKey(key);
+    if (val) {
+      write("\"");
+      writeEscaped(val);
+      write("\"");
+    } else {
+      write("null");
+    }
+    afterValue();
+  }
+
+  template <typename T>
+  std::enable_if_t<std::is_same_v<std::decay_t<T>, bool>, void> writeField(
+      std::string_view key, T val) {
+    appendKey(key);
+    write(val ? "true" : "false");
+    afterValue();
+  }
+
+  template <typename T>
+  std::enable_if_t<std::is_integral_v<std::decay_t<T>> &&
+                       !std::is_same_v<std::decay_t<T>, bool>,
+                   void>
+  writeField(std::string_view key, T val) {
+    appendKey(key);
+    char buf[24];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), val);
+    if (ec == std::errc{}) {
+      write(std::string_view(buf, ptr - buf));
+    }
+    afterValue();
+  }
+
+  /**
+   * @brief Overload to allow float usage in generic/variant contexts.
+   */
+  void writeField(std::string_view key, float val) {
+    writeFieldFloat(key, val);
+  }
+
+  void writeFieldFloat(std::string_view key, float val, int precision = 2) {
+    appendKey(key);
+    char buf[lessjson::JsonLimits::formatting_buffer_size]{};
+    // Pass thresholds explicitly to match the forward declaration without
+    // defaults
+    const char* end = lessjson::formatFloat(
+        val, precision, buf, sizeof(buf),
+        lessjson::FormattingLimits::float_lower_threshold,
+        lessjson::FormattingLimits::float_upper_threshold);
+    write(std::string_view(buf, end - buf));
+    afterValue();
+  }
+
+  void writeHexField(std::string_view key, ByteView data) {
+    appendKey(key);
+    write("\"");
+    lessjson::detail::appendHexFieldToWriter(*this, data);
+    write("\"");
+    afterValue();
+  }
+
+  /**
+   * @brief Alias for writeHexField for naming consistency.
+   */
+  void writeFieldHex(std::string_view key, ByteView data) {
+    writeHexField(key, data);
+  }
+
+  void writeTimestampField(std::string_view key, uint64_t ms);
+
+  bool isFirst() const { return first_; }
 
  private:
   JsonChunkVisitor visitor_;
-  char buffer_[JsonLimits::writer_buffer_size];
-  std::size_t pos_ = 0;
+  char buffer_[lessjson::JsonLimits::writer_buffer_size];  // Optimized for
+                                                           // ESP32-C3 stack
+                                                           // usage
+  size_t pos_ = 0;
   bool first_ = true;
   bool pretty_ = false;
   int indent_level_ = 0;
   bool after_key_ = false;
 
-  void before_value();
-  void after_value();
-  void write_indent();
+  void beforeValue() {
+    if (!first_) write(",");
+    if (pretty_ && !after_key_ && indent_level_ > 0) writeIndent();
+    after_key_ = false;
+  }
+
+  void afterValue() {
+    first_ = false;
+    after_key_ = false;
+  }
+
+  void writeIndent() {
+    if (!pretty_) return;
+    write("\n");
+    for (int i = 0; i < indent_level_ * lessjson::JsonLimits::indent_spaces;
+         ++i)
+      write(" ");
+  }
 };
 
 }  // namespace lessjson

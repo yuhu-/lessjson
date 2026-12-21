@@ -2,8 +2,7 @@
 
 Zero-allocation, streaming JSON pull-parser and writer for C++17.
 
-Designed for embedded and resource-constrained targets (no exceptions, no RTTI,
-no heap allocation in the hot path). Extracted from the [eBUS library](https://github.com/yuhu-/ebus).
+Designed for embedded and resource-constrained targets (no exceptions, no RTTI, no heap allocation).
 
 ## Features
 
@@ -22,7 +21,8 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-## License
+For reporting bugs and requesting features, please use the GitHub [Issues](https://github.com/yuhu-/lessjson/issues) page.
+
 
 ---
 *This project is licensed under the [GPL-3.0-or-later](LICENSE).*
