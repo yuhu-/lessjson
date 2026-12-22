@@ -14,7 +14,7 @@
 #include <utility>
 #include <variant>
 
-#include "lessjson/protocol_limits.hpp"
+#include "lessjson/limits.hpp"
 #include "lessjson/types.hpp"
 
 namespace lessjson {

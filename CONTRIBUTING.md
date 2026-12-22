@@ -15,7 +15,7 @@ Thank you for your interest in contributing to lessjson! To maintain high code q
 *   **Enumerators**: `lowercase` (e.g., `object_start`, `array_end`) — enumerators are constants.
 *   **Private Members**: `snake_case_` with a trailing underscore (e.g., `buffer_`, `pos_`). Plain data fields of structs take no underscore.
 *   **Macros and Feature Flags**: `SCREAMING_SNAKE_CASE` (e.g., `LESSJSON_BUILD_TESTS`). This style is strictly reserved for preprocessor defines.
-*   **Files and Directories**: `snake_case` (e.g., `json_reader.cpp`, `protocol_limits.hpp`).
+*   **Files and Directories**: `snake_case` (e.g., `json_reader.cpp`, `limits.hpp`).
 
 ### Class Structure and Ordering
 Members in classes that implement logic or state machines should follow this order:

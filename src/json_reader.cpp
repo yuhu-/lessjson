@@ -9,7 +9,7 @@
 #include <charconv>
 #include <cstring>
 
-#include "lessjson/protocol_limits.hpp"
+#include "lessjson/limits.hpp"
 
 namespace lessjson {
 
