@@ -136,6 +136,35 @@ TEST_CASE("JSON Utils: Streaming Writer", "[utils][json]") {
   }
 }
 
+namespace {
+// Reuses the stack frames freed by the writer-creating helper below, so a
+// stale pointer into them faults instead of accidentally still working.
+void burn_stack(int depth) {
+  volatile char scratch[256];
+  for (int i = 0; i < 256; ++i) scratch[i] = static_cast<char>(i);
+  if (depth > 0) burn_stack(depth - 1);
+}
+}  // namespace
+
+TEST_CASE("JSON Utils: Visitor owns a temporary lambda", "[utils][json]") {
+  // Regression: JsonChunkVisitor must own its closure. The natural
+  // one-liner binds a temporary lambda that dies at the end of the
+  // construction statement, while the writer flushes later (e.g. from
+  // Scope destructors) — a non-owning sink dangles here.
+  auto make_writer = [](std::string& out) {
+    return JsonWriter([&out](std::string_view chunk) { out.append(chunk); });
+  };
+
+  std::string result;
+  {
+    JsonWriter writer = make_writer(result);  // temp lambda dies here
+    burn_stack(4);                            // overwrite the dead frame
+    auto root = writer.objectScope();
+    writer.writeField("k", "v");
+  }
+  REQUIRE(result == "{\"k\":\"v\"}");
+}
+
 TEST_CASE("JSON Utils: Pull-Parser Extraction", "[utils][json]") {
   std::string_view json = R"({
     "bus": { "window_us": 4500, "active": true },

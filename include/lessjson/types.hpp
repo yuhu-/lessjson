@@ -71,49 +71,59 @@ struct ByteView {
 };
 
 /**
- * @brief Non-owning, allocation-free reference to a callable.
+ * @brief Bounded, owning, allocation-free chunk sink.
  *
- * Holds a pointer to the callable plus a static invoker function — no heap,
- * no type-erasure buffer (llvm::FunctionRef pattern). The referenced callable
- * must outlive this FunctionRef: bind only to objects whose lifetime covers
- * every use (a lambda passed into a synchronous call is the typical case).
+ * Type-erases the callable into a fixed inline buffer: the closure is
+ * *copied* into this object, so a lambda bound as a temporary (the natural
+ * `JsonWriter w([&](...){...});` one-liner) cannot dangle — JsonWriter may
+ * flush long after the construction statement ended. No heap, no virtual
+ * calls. Callables larger than storage_size, or non-trivially copyable
+ * ones (e.g. a by-value std::string capture), are rejected at compile
+ * time; capture a pointer to the state instead of the state itself.
  */
-template <typename Sig>
-class FunctionRef;
-
-template <typename R, typename... Args>
-class FunctionRef<R(Args...)> {
+class JsonChunkVisitor {
  public:
-  FunctionRef() noexcept = default;
+  /// Inline storage for the bound callable, in bytes.
+  static constexpr std::size_t storage_size = 32;
+
+  JsonChunkVisitor() noexcept = default;
 
   template <typename F,
             typename = std::enable_if_t<
-                !std::is_same<std::decay_t<F>, FunctionRef>::value &&
-                std::is_invocable_r_v<R, F, Args...>>>
+                !std::is_same<std::decay_t<F>, JsonChunkVisitor>::value &&
+                std::is_invocable_r_v<void, const std::decay_t<F>&,
+                                      std::string_view>>>
   // NOLINTNEXTLINE(google-explicit-constructor) — implicit by design
-  FunctionRef(F&& f) noexcept
-      : obj_(static_cast<void*>(
-            const_cast<std::remove_reference_t<F>*>(std::addressof(f)))),
-        invoke_([](void* o, Args... args) -> R {
-          return (*reinterpret_cast<std::remove_reference_t<F>*>(o))(
-              std::forward<Args>(args)...);
-        }) {}
-
-  R operator()(Args... args) const {
-    return invoke_(obj_, std::forward<Args>(args)...);
+  JsonChunkVisitor(F&& f) {
+    using Callable = std::decay_t<F>;
+    static_assert(sizeof(Callable) <= storage_size,
+                  "JsonChunkVisitor: callable too large for the inline "
+                  "buffer — capture a pointer to the state, not the state "
+                  "itself");
+    static_assert(std::is_trivially_copyable_v<Callable>,
+                  "JsonChunkVisitor: callable must be trivially copyable "
+                  "(capturing lambdas are; by-value captures of "
+                  "non-trivially-copyable types are not)");
+    std::memcpy(buffer_, std::addressof(f), sizeof(Callable));
+    invoker_ = &invoke_stub<Callable>;
   }
 
-  /// True when bound to a callable (a default-constructed FunctionRef is
-  /// empty).
-  explicit operator bool() const noexcept { return invoke_ != nullptr; }
+  void operator()(std::string_view chunk) const { invoker_(buffer_, chunk); }
+
+  /// True when bound to a callable (a default-constructed visitor is empty).
+  explicit operator bool() const noexcept { return invoker_ != nullptr; }
 
  private:
-  void* obj_ = nullptr;
-  R (*invoke_)(void*, Args...) = nullptr;
-};
+  using Invoker = void (*)(const char*, std::string_view);
 
-/// Chunk sink used by JsonWriter for streaming output.
-using JsonChunkVisitor = FunctionRef<void(std::string_view chunk)>;
+  template <typename F>
+  static void invoke_stub(const char* buf, std::string_view chunk) {
+    (*reinterpret_cast<const F*>(buf))(chunk);
+  }
+
+  alignas(std::max_align_t) char buffer_[storage_size]{};
+  Invoker invoker_ = nullptr;
+};
 
 class JsonWriter;  // Forward declaration for has_to_json trait
 
