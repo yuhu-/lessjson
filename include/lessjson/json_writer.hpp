@@ -36,7 +36,8 @@ void appendHexFieldToWriter(JsonWriter& writer, ByteView data);
 /**
  * @brief Helper for zero-allocation streaming JSON generation.
  * Buffers small parts and flushes to the JsonChunkVisitor to minimize calls.
- * Optimized for ESP32-C3 stack usage (256-byte buffer).
+ * Optimized for ESP32-C3 stack usage (fixed-size stack buffer, sized by
+ * JsonLimits::writer_buffer_size).
  */
 class JsonWriter {
  public:
@@ -186,7 +187,7 @@ class JsonWriter {
   void writeEscaped(std::string_view s) {
     // Optimized: Use a lambda to route chunks back through write() for
     // buffering, instead of calling the raw visitor directly and bypassing the
-    // 256-byte buffer.
+    // writer buffer.
     lessjson::detail::writeEscapedJson(
         s, [this](std::string_view chunk) { this->write(chunk); });
   }
